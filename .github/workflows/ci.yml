@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shellcheck
+        run: shellcheck mattle docker/entrypoint.sh
+      - name: Runs under the Bash 3.2 that macOS ships
+        run: docker run --rm -v "$PWD:/m:ro" bash:3.2 bash -c 'ln -s /usr/local/bin/bash /bin/bash && /m/mattle help > /dev/null'
+      - name: Build the image
+        run: ./mattle setup
+      - name: Doctor
+        # The runner has less memory than Rattle needs, so only the probe has to pass.
+        run: ./mattle doctor || ./mattle exec x86-64-v3-probe
+      - name: Probe catches a processor without x86-64-v3
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+          gcc -O1 -static -o probe probe/x86-64-v3-probe.c
+          ! qemu-x86_64 -cpu qemu64 ./probe
+          qemu-x86_64 -cpu max ./probe

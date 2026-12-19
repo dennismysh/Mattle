@@ -1,0 +1,309 @@
+#!/bin/bash
+# mattle: build and use Rattle (https://github.com/anthropics/rattle) from an
+# Apple Silicon Mac, in an x86-64 Linux container. Run `./mattle help`.
+#
+# Written for the Bash 3.2 that ships with macOS: no associative arrays,
+# mapfile or ${var,,}.
+
+# Scripts in single quotes run in the container, so they expand there.
+# shellcheck disable=SC2016
+
+set -euo pipefail
+
+MATTLE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DOCKER=${MATTLE_DOCKER:-docker}
+IMAGE=${MATTLE_IMAGE:-mattle:latest}
+SRC_VOLUME=${MATTLE_SRC_VOLUME:-mattle-src}
+CACHE_VOLUME=${MATTLE_CACHE_VOLUME:-mattle-cache}
+RATTLE_URL=${MATTLE_RATTLE_URL:-https://github.com/anthropics/rattle.git}
+# Inside the container.
+RATTLE_ROOT=/home/rattle/src/rattle
+
+usage() {
+  cat <<'USAGE'
+Usage: mattle COMMAND [ARGS...]
+
+Setting up
+  doctor             Check the container runtime, its memory, and that it runs x86-64-v3 code
+  setup              Build the container image
+  fetch [REF]        Clone anthropics/rattle into the source volume, or update it to REF
+  bootstrap [ARGS]   Build the compiler from source (./bootstrap.sh); hours, needs 32 GiB
+  import FILE|URL    Install a compiler that `mattle export` made, instead of bootstrapping
+  export FILE        Save the bootstrapped compiler as a .tar.gz, to import on another machine
+
+Using Rattle (the current directory is mounted at /work)
+  rattle ARGS...     Run the compiler, e.g. `mattle rattle build --unproved ...`
+  bazel ARGS...      Run Bazel in Rattle's own workspace, e.g. `mattle bazel run //tests/programs/cat`
+  run FILE [ARGS]    Run an x86-64 Linux executable that Rattle built
+  exec CMD...        Run any command in the container, in /work
+  shell              Open a shell in the container
+
+Housekeeping
+  status             Show the Rattle checkout's commit and whether a compiler is built
+  clean              Delete the volumes (Rattle checkout, build and caches)
+
+Environment: MATTLE_DOCKER (docker or podman), MATTLE_IMAGE, MATTLE_DOCKER_FLAGS (for
+`docker run`), MATTLE_BUILD_FLAGS (for `docker build`), MATTLE_CA_CERT (an extra CA for
+`setup`), MATTLE_SRC_VOLUME, MATTLE_CACHE_VOLUME, MATTLE_RATTLE_URL.
+USAGE
+}
+
+die() {
+  echo "mattle: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "mattle: $*" >&2
+}
+
+need_docker() {
+  command -v "$DOCKER" > /dev/null 2>&1 ||
+    die "'$DOCKER' not found. Install a container runtime first (see README.md)."
+  "$DOCKER" info > /dev/null 2>&1 ||
+    die "'$DOCKER' can't reach its daemon. Start Colima, OrbStack or Docker Desktop first."
+}
+
+need_image() {
+  need_docker
+  "$DOCKER" image inspect "$IMAGE" > /dev/null 2>&1 || {
+    note "image $IMAGE not found; building it"
+    cmd_setup
+  }
+}
+
+# run [--workdir DIR] [--no-tty] CMD... runs CMD in a fresh container.
+run() {
+  local workdir=/work tty=yes
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --workdir) workdir=$2; shift 2 ;;
+      --no-tty) tty=; shift ;;
+      *) break ;;
+    esac
+  done
+  need_image
+  local flags="--rm -i"
+  if [ "$tty" ] && [ -t 0 ] && [ -t 1 ]; then flags="$flags -t"; fi
+  # QEMU_CPU only matters under QEMU, where it asks for every feature it can
+  # emulate. seccomp=unconfined lets Bazel's sandbox create namespaces.
+  # shellcheck disable=SC2086 # $flags and MATTLE_DOCKER_FLAGS are word lists.
+  "$DOCKER" run $flags --init --platform linux/amd64 --hostname mattle \
+    --security-opt seccomp=unconfined \
+    -e QEMU_CPU=max \
+    -v "$SRC_VOLUME:/home/rattle/src" \
+    -v "$CACHE_VOLUME:/home/rattle/.cache" \
+    -v "$PWD:/work" \
+    -w "$workdir" \
+    ${MATTLE_DOCKER_FLAGS:-} \
+    "$IMAGE" "$@"
+}
+
+need_checkout() {
+  run --no-tty test -d "$RATTLE_ROOT/rattle" ||
+    die "Rattle isn't fetched yet. Run: mattle fetch"
+}
+
+need_compiler() {
+  need_checkout
+  run --no-tty test -x "$RATTLE_ROOT/rattle/build/rattle" ||
+    die "No compiler yet. Run 'mattle bootstrap', or 'mattle import FILE' (see README.md)."
+}
+
+cmd_setup() {
+  need_docker
+  note "building $IMAGE for linux/amd64"
+  local extra_ca=$MATTLE_DIR/docker/ca/mattle-extra.crt status=0
+  if [ "${MATTLE_CA_CERT:-}" ]; then
+    [ -f "$MATTLE_CA_CERT" ] || die "MATTLE_CA_CERT: $MATTLE_CA_CERT not found"
+    cp "$MATTLE_CA_CERT" "$extra_ca"
+  fi
+  # shellcheck disable=SC2086 # MATTLE_BUILD_FLAGS is a word list.
+  "$DOCKER" build --platform linux/amd64 ${MATTLE_BUILD_FLAGS:-} -t "$IMAGE" \
+    -f "$MATTLE_DIR/docker/Dockerfile" "$MATTLE_DIR" || status=$?
+  rm -f "$extra_ca"
+  return $status
+}
+
+cmd_doctor() {
+  local problems=0
+  echo "Host: $(uname -s) $(uname -m)"
+  if [ "$(uname -s)" = Darwin ]; then
+    echo "macOS: $(sw_vers -productVersion 2> /dev/null || echo unknown)"
+    echo "Mac memory: $(($(sysctl -n hw.memsize) / 1073741824)) GiB"
+  fi
+
+  if ! command -v "$DOCKER" > /dev/null 2>&1; then
+    echo "FAIL: '$DOCKER' isn't installed. See README.md for Colima, OrbStack or Docker Desktop."
+    return 1
+  fi
+  if ! "$DOCKER" info > /dev/null 2>&1; then
+    echo "FAIL: '$DOCKER' can't reach its daemon. Start your container runtime."
+    return 1
+  fi
+
+  local os arch memory cpus
+  os=$("$DOCKER" info --format '{{.OperatingSystem}}' 2> /dev/null || echo unknown)
+  arch=$("$DOCKER" info --format '{{.Architecture}}' 2> /dev/null || echo unknown)
+  memory=$("$DOCKER" info --format '{{.MemTotal}}' 2> /dev/null || echo 0)
+  cpus=$("$DOCKER" info --format '{{.NCPU}}' 2> /dev/null || echo '?')
+  memory=$((memory / 1073741824))
+  echo "Container runtime: $os ($arch), $cpus CPUs, $memory GiB"
+
+  if [ "$memory" -lt 15 ]; then
+    echo "FAIL: the runtime's VM has $memory GiB. Rattle needs 16 GiB to build programs, 32 GiB to bootstrap."
+    problems=$((problems + 1))
+  elif [ "$memory" -lt 31 ]; then
+    echo "WARN: $memory GiB is enough to build programs, but bootstrapping needs 32 GiB."
+  fi
+
+  need_image
+  echo "Checking that the container runs x86-64-v3 code:"
+  if run --no-tty x86-64-v3-probe; then
+    :
+  else
+    problems=$((problems + 1))
+    case $os in
+      *OrbStack*) echo "OrbStack: Settings > System > turn off 'Use Rosetta to run Intel code', then restart it." ;;
+      *"Docker Desktop"*) echo "Docker Desktop: Settings > General > turn off 'Use Rosetta for x86_64/amd64 emulation on Apple Silicon', then restart it." ;;
+      *) echo "Colima/Lima: recreate the VM without Rosetta (no --vz-rosetta), then run: $DOCKER run --privileged --rm tonistiigi/binfmt --install amd64" ;;
+    esac
+  fi
+
+  if run --no-tty test -x "$RATTLE_ROOT/rattle/build/rattle"; then
+    echo "Compiler: built"
+  elif run --no-tty test -d "$RATTLE_ROOT/rattle"; then
+    echo "Compiler: not built yet (run 'mattle bootstrap' or 'mattle import')"
+  else
+    echo "Rattle: not fetched yet (run 'mattle fetch')"
+  fi
+
+  if [ "$problems" -gt 0 ]; then
+    echo "$problems problem(s) found."
+    return 1
+  fi
+  echo "All checks passed."
+}
+
+cmd_fetch() {
+  local ref=${1:-}
+  # $1 and $2 are passed to the container's shell as positional parameters.
+  run --no-tty bash -euo pipefail -c '
+    url=$1 ref=$2 root='"$RATTLE_ROOT"'
+    if [ ! -d "$root/.git" ]; then
+      echo "Cloning $url (about 1 GB)..."
+      git clone --filter=blob:none "$url" "$root"
+    else
+      git -C "$root" fetch --tags origin
+    fi
+    if [ "$ref" ]; then
+      git -C "$root" checkout --detach "$ref"
+    elif [ "$(git -C "$root" rev-parse --abbrev-ref HEAD)" != HEAD ]; then
+      git -C "$root" pull --ff-only
+    fi
+    echo "Rattle is at $(git -C "$root" log -1 --format="%h %cd %s" --date=short)"
+  ' fetch "$RATTLE_URL" "$ref"
+}
+
+cmd_bootstrap() {
+  need_checkout
+  note "bootstrapping takes 4-6 hours natively on 12 cores, and much longer under emulation."
+  note "it needs 32 GiB of memory in the container runtime's VM. Progress can be silent for an hour."
+  run --no-tty bash -euo pipefail -c '
+    cd '"$RATTLE_ROOT"'/antt && rustup target add x86_64-unknown-linux-musl
+    cd ../rattle && exec ./bootstrap.sh "$@"
+  ' bootstrap "$@"
+}
+
+cmd_export() {
+  local file=${1:-}
+  [ "$file" ] || die "usage: mattle export FILE.tar.gz"
+  need_compiler
+  run --no-tty bash -euo pipefail -c '
+    cd '"$RATTLE_ROOT"'
+    git rev-parse HEAD > /tmp/MATTLE-COMMIT
+    tar -czf - -C /tmp MATTLE-COMMIT -C '"$RATTLE_ROOT"'/rattle build/rattle
+  ' > "$file"
+  note "wrote $file ($(du -h "$file" | cut -f1)); import it with: mattle import $file"
+}
+
+cmd_import() {
+  local source=${1:-}
+  [ "$source" ] || die "usage: mattle import FILE.tar.gz|URL"
+  need_checkout
+  local input
+  case $source in
+    http://* | https://*) input=$(mktemp); curl -fL -o "$input" "$source" ;;
+    *) [ -f "$source" ] || die "$source not found"; input=$source ;;
+  esac
+  run --no-tty bash -euo pipefail -c '
+    root='"$RATTLE_ROOT"'
+    tmp=$(mktemp -d)
+    tar -xzf - -C "$tmp"
+    [ -x "$tmp/build/rattle" ] || { echo "mattle: archive has no build/rattle" >&2; exit 1; }
+    have=$(git -C "$root" rev-parse HEAD)
+    want=$(cat "$tmp/MATTLE-COMMIT" 2>/dev/null || echo unknown)
+    if [ "$want" != "$have" ]; then
+      echo "mattle: the compiler was built from Rattle $want, but the checkout is at $have." >&2
+      echo "mattle: run '\''mattle fetch $want'\'' first, so the compiler matches its library." >&2
+      exit 1
+    fi
+    install -D -m 755 "$tmp/build/rattle" "$root/rattle/build/rattle"
+    echo "Installed $(sha256sum "$root/rattle/build/rattle" | cut -c1-16)... as rattle/build/rattle"
+  ' < "$input"
+  case $source in http://* | https://*) rm -f "$input" ;; esac
+}
+
+cmd_status() {
+  need_checkout
+  run --no-tty bash -c '
+    cd '"$RATTLE_ROOT"'
+    echo "Rattle: $(git log -1 --format="%h %cd %s" --date=short)"
+    if [ -x rattle/build/rattle ]; then
+      echo "Compiler: rattle/build/rattle, sha256 $(sha256sum rattle/build/rattle | cut -c1-16)..."
+    else
+      echo "Compiler: not built"
+    fi
+  '
+}
+
+cmd_clean() {
+  need_docker
+  printf "Delete volumes %s and %s (Rattle checkout, build, caches)? [y/N] " "$SRC_VOLUME" "$CACHE_VOLUME"
+  local answer
+  read -r answer
+  case $answer in
+    y | Y | yes) "$DOCKER" volume rm "$SRC_VOLUME" "$CACHE_VOLUME" ;;
+    *) echo "Nothing deleted." ;;
+  esac
+}
+
+main() {
+  local command=${1:-help}
+  [ $# -gt 0 ] && shift
+  case $command in
+    doctor) cmd_doctor ;;
+    setup) cmd_setup ;;
+    fetch) cmd_fetch "$@" ;;
+    bootstrap) cmd_bootstrap "$@" ;;
+    import) cmd_import "$@" ;;
+    export) cmd_export "$@" ;;
+    rattle) need_compiler; run "$RATTLE_ROOT/rattle/build/rattle" "$@" ;;
+    bazel) need_checkout; run --workdir "$RATTLE_ROOT/rattle" bazel "$@" ;;
+    run)
+      [ $# -gt 0 ] || die "usage: mattle run FILE [ARGS...]"
+      local file=$1
+      shift
+      case $file in /*) ;; *) file=/work/$file ;; esac
+      run "$file" "$@"
+      ;;
+    exec) [ $# -gt 0 ] || die "usage: mattle exec CMD [ARGS...]"; run "$@" ;;
+    shell) run bash -l ;;
+    status) cmd_status ;;
+    clean) cmd_clean ;;
+    help | -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
