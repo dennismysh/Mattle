@@ -21,6 +21,6 @@ jobs:
       - name: Probe catches a processor without x86-64-v3
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
-          gcc -O1 -static -o probe probe/x86-64-v3-probe.c
-          ! qemu-x86_64 -cpu qemu64 ./probe
-          qemu-x86_64 -cpu max ./probe
+          gcc -O1 -static -o /tmp/probe probe/x86-64-v3-probe.c
+          ! qemu-x86_64 -cpu qemu64 /tmp/probe
+          qemu-x86_64 -cpu max /tmp/probe
